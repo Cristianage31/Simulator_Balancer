@@ -1,16 +1,17 @@
 from engine.simulation import TycoonSimulation
 
+
 if __name__ == "__main__":
-    print("Initializing Headless Tycoon Simulation (Phase 1)...")
-    
+    print("Initializing headless Roblox gameplay environment...")
     sim = TycoonSimulation(dt=0.05)
-    results = sim.run_to_completion(max_time=120.0) # change to 120 or 1200
-    
-    print(f"Simulation finished. Total ticks recorded: {len(results)}")
-    print("Sample telemetry (first 5 ticks):")
-    for r in results[:5]:
-        print(r)
-        
-    print("\nSample telemetry (last 5 ticks):")
-    for r in results[-5:]:
-        print(r)
+    sim.move_to_training_station("station_1")
+    bag_z = sim.player.target_z
+    travel_time = abs(bag_z - sim.player.pos_z) / sim.player.walkspeed
+    sim.run_for(travel_time)
+    sim.start_training("station_1")
+    results = sim.run_for(5.0)
+
+    print(f"Simulation finished at {sim.elapsed_time:.2f} seconds.")
+    print(f"Training events recorded: {sum(len(row['events']) for row in results)}")
+    print("Final observation:")
+    print(sim.get_telemetry_snapshot())

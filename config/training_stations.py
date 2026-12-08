@@ -1,5 +1,6 @@
 # config/training_stations.py
-COOLDOWN = 0.1
+TRAINING_INTERVAL = 0.5
+COOLDOWN = TRAINING_INTERVAL
 TRAINING_STATIONS = [
     {
         "id": "station_1",

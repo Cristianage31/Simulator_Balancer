@@ -5,8 +5,13 @@ PLAYER_BASE_LEVEL_XP_REQUIREMENT = 25.0 # Base XP required to reach level 2, wil
 PLAYER_LEVELS_THRESHOLD = 10 # Every this amount of levels, the XP multiplier will increase by a multiplier
 PLAYER_LEVEL_BASE_XP_MULTIPLIER = 1.18 # ratio for calculating the next level's XP requirement
 PLAYER_LEVELS_XP_ADDITION = 0.02 # ratio for calculating the next level's XP requirement
-WALK_SPEED_ADDITION = 0.5 # walkspeed increment for every level up
+WALK_SPEED_ADDITION = 1.0 # walkspeed increment for every level up
 INTIAL_WALKSPEED = 16.0 # start walkspeed
+NORMAL_PUNCH_COOLDOWN = 0.12
+BASE_CLICK_POWER = 1.0
+DEFAULT_PUNCH_POWER_MULTIPLIER = 1.0
+AUTO_CLICKER_ENABLED = True
+AUTO_CLICKER_INTERVAL = 0.15
 
 # ---------- TELEPORT ---------------------
 
@@ -50,11 +55,39 @@ REBIRTH_ADD_BASE_MULTI = 1.0 # Each rebirth will increase the multiplier by this
 def get_wall_delay(Wall_Count: int):
     return (WALL_DELAY * Wall_Count) + (FADE_TIME) + INITIAL_DELAY
 
-def get_wall_health(Wall_Number: int):
-    return FIRST_WALL_HEALTH * ((BASE_WALL_HEALTH_MULTI + WALL_HEALTH_MULTI_INCREASE * (Wall_Number - 1)) ** WALL_EXPONENT)
+def get_wall_health(Wall_Number: int, config=None):
+    first_wall_health = FIRST_WALL_HEALTH if config is None else config.first_wall_health
+    base_multiplier = (
+        BASE_WALL_HEALTH_MULTI
+        if config is None
+        else config.base_wall_health_multiplier
+    )
+    multiplier_increase = (
+        WALL_HEALTH_MULTI_INCREASE
+        if config is None
+        else config.wall_health_multiplier_increase
+    )
+    exponent = WALL_EXPONENT if config is None else config.wall_exponent
+    return first_wall_health * (
+        (base_multiplier + multiplier_increase * (Wall_Number - 1)) ** exponent
+    )
 
-def calculate_ind_wall_health(Wall_Number: int, Wall_Index: int):
-    total_health = 0.0
-    total_health += get_wall_health(Wall_Number)
-    total_health *= WALL_HEALTH_DISTRUBTION.get(Wall_Index, 0.0)
+
+def calculate_ind_wall_health(Wall_Number: int, Wall_Index: int, config=None):
+    distribution = (
+        WALL_HEALTH_DISTRUBTION
+        if config is None
+        else config.wall_health_distribution
+    )
+    total_health = get_wall_health(Wall_Number, config)
+    total_health *= distribution.get(Wall_Index, 0.0)
     return total_health
+
+
+def get_stage_reward(stage_number: int, config=None):
+    if stage_number < 1:
+        raise ValueError("stage_number must be at least 1")
+    # Retained from the existing Python config; not verified against Roblox.
+    base_reward = BASE_WIN_REWARD if config is None else config.base_win_reward
+    exponent = WIN_REWARD_EXPO if config is None else config.win_reward_exponent
+    return base_reward * (exponent ** (stage_number - 1))
