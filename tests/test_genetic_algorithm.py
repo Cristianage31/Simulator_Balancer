@@ -46,8 +46,8 @@ def execution(status, simulated_time, total_limit=False):
     return _BenchmarkExecution(result, 0.01, total_limit)
 
 
-def slow_worker(connection, *args):
-    time.sleep(3.0)
+def slow_worker(connection, *_args):
+    time.sleep(3.0 if _args else 0.0)
     connection.close()
 
 
@@ -290,6 +290,33 @@ class GeneticAlgorithmTests(unittest.TestCase):
         self.assertEqual(result.best_completion_time, 290.0)
         self.assertEqual(result.best_absolute_error, 10.0)
 
+    def test_worker_supervisor_exception_preserves_previous_best(self):
+        responses = [
+            execution(EpisodeStatus.COMPLETED, 290.0),
+            RuntimeError("pipe poll failed"),
+        ]
+        with patch(
+            "optimizer.genetic_algorithm._run_benchmark_with_deadline",
+            side_effect=responses,
+        ) as runner:
+            result = genetic_algorithm(
+                target_time=300.0,
+                population_size=3,
+                generations=2,
+                max_evaluations=6,
+                max_runtime_seconds=5.0,
+                benchmark_timeout_seconds=2.0,
+            )
+
+        self.assertEqual(runner.call_count, 2)
+        self.assertEqual(result.candidates_evaluated, 2)
+        self.assertEqual(result.failed_candidates, 1)
+        self.assertEqual(result.best_completion_time, 290.0)
+        self.assertEqual(result.best_absolute_error, 10.0)
+        self.assertFalse(result.completed)
+        self.assertEqual(result.termination_reason, "benchmark_execution_error")
+        self.assertIn("pipe poll failed", result.evaluations[-1].failure_reason)
+
     def test_failed_and_individually_timed_out_runs_do_not_receive_fitness(self):
         responses = [
             execution(
@@ -342,6 +369,160 @@ class GeneticAlgorithmTests(unittest.TestCase):
             "benchmark_wall_clock_deadline",
         )
         self.assertLess(result.wall_clock_seconds, 2.0)
+
+    def test_total_deadline_also_terminates_and_joins_worker(self):
+        started = time.monotonic()
+        result = _run_benchmark_with_deadline(
+            candidate_config=SimulationConfig(),
+            policy_config=None,
+            seed=1,
+            dt=0.05,
+            max_simulated_duration=3600.0,
+            max_steps=100000,
+            benchmark_timeout_seconds=2.0,
+            experiment_deadline=started + 0.25,
+            worker_target=slow_worker,
+        )
+
+        self.assertEqual(result.result.status, EpisodeStatus.TIMEOUT)
+        self.assertEqual(result.result.timeout_reason, "total_runtime_limit")
+        self.assertTrue(result.total_runtime_limit_reached)
+        self.assertLess(result.wall_clock_seconds, 2.0)
+
+    def test_deadline_crossed_during_worker_cleanup_marks_run_incomplete(self):
+        class FakeConnection:
+            def __init__(self, response=None):
+                self.response = response
+                self.closed = False
+
+            def poll(self, timeout):
+                return self.response is not None
+
+            def recv(self):
+                response = self.response
+                self.response = None
+                return response
+
+            def close(self):
+                self.closed = True
+
+        class FakeProcess:
+            pid = 123
+
+            def __init__(self):
+                self.alive = True
+                self.closed = False
+
+            def start(self):
+                pass
+
+            def is_alive(self):
+                return self.alive
+
+            def terminate(self):
+                self.alive = False
+
+            def join(self, timeout=None):
+                pass
+
+            def kill(self):
+                self.alive = False
+
+            def close(self):
+                self.closed = True
+
+        class FakeContext:
+            def __init__(self):
+                self.process = FakeProcess()
+                self.receiver = FakeConnection(
+                    ("result", benchmark_result(EpisodeStatus.COMPLETED, 300.0))
+                )
+                self.sender = FakeConnection()
+
+            def Pipe(self, duplex=False):
+                return self.receiver, self.sender
+
+            def Process(self, target, args):
+                return self.process
+
+        context = FakeContext()
+        monotonic_values = iter((0.0, 0.1, 10.1, 10.1))
+        with patch(
+            "optimizer.genetic_algorithm.multiprocessing.get_context",
+            return_value=context,
+        ), patch(
+            "optimizer.genetic_algorithm.time.monotonic",
+            side_effect=lambda: next(monotonic_values),
+        ):
+            result = _run_benchmark_with_deadline(
+                candidate_config=SimulationConfig(),
+                policy_config=None,
+                seed=1,
+                dt=0.05,
+                max_simulated_duration=3600.0,
+                max_steps=100000,
+                benchmark_timeout_seconds=15.0,
+                experiment_deadline=10.0,
+            )
+
+        self.assertEqual(result.result.status, EpisodeStatus.COMPLETED)
+        self.assertTrue(result.total_runtime_limit_reached)
+        self.assertTrue(context.process.closed)
+
+    def test_worker_start_exception_is_reported_as_failed_evaluation(self):
+        class FakeConnection:
+            closed = False
+
+            def close(self):
+                self.closed = True
+
+        class FakeProcess:
+            pid = None
+            closed = False
+
+            def __init__(self):
+                self.args = None
+
+            def start(self):
+                raise TypeError("candidate config could not be pickled")
+
+            def close(self):
+                self.closed = True
+
+        class FakeContext:
+            def __init__(self):
+                self.process = FakeProcess()
+                self.connections = (FakeConnection(), FakeConnection())
+
+            def Pipe(self, duplex=False):
+                return self.connections
+
+            def Process(self, target, args):
+                self.process.args = args
+                return self.process
+
+        started = time.monotonic()
+        context = FakeContext()
+        with patch(
+            "optimizer.genetic_algorithm.multiprocessing.get_context",
+            return_value=context,
+        ):
+            result = _run_benchmark_with_deadline(
+                candidate_config=SimulationConfig(),
+                policy_config=None,
+                seed=1,
+                dt=0.05,
+                max_simulated_duration=3600.0,
+                max_steps=100000,
+                benchmark_timeout_seconds=1.0,
+                experiment_deadline=started + 5.0,
+            )
+
+        self.assertEqual(result.result.status, EpisodeStatus.FAILED)
+        self.assertIn("benchmark worker could not start", result.result.failure_reason)
+        self.assertFalse(result.total_runtime_limit_reached)
+        self.assertTrue(context.process.closed)
+        self.assertTrue(all(connection.closed for connection in context.connections))
 
     def test_no_completed_candidates_returns_no_best(self):
         with patch(

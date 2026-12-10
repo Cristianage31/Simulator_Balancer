@@ -3,12 +3,14 @@
 from collections.abc import Mapping
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import math
 import multiprocessing
 from numbers import Real
 import random
 import time
 from typing import Dict, List, Optional
+import uuid
 
 from benchmark.episode import (
     BaselinePolicyConfig,
@@ -45,6 +47,7 @@ class GACandidateEvaluation:
     benchmark_result: BenchmarkResult
     failure_reason: Optional[str] = None
     timeout_reason: Optional[str] = None
+    candidate_id: str = ""
 
 
 @dataclass
@@ -56,6 +59,37 @@ class GenerationSummary:
     best_generation_error: Optional[float]
     best_so_far_error: Optional[float]
     best_so_far_values: Optional[Dict[str, float]]
+    average_fitness: Optional[float] = None
+    worst_fitness: Optional[float] = None
+    best_completion_time: Optional[float] = None
+    best_candidate_values: Optional[Dict[str, float]] = None
+    failed_evaluations: int = 0
+    timed_out_evaluations: int = 0
+
+
+@dataclass
+class GAExperimentConfig:
+    target_time: float
+    ga_seed: object
+    benchmark_seed: object
+    dt: float
+    parameter_bounds: Dict[str, tuple]
+    population_size: int
+    generations: int
+    max_evaluations: int
+    max_runtime_seconds: float
+    benchmark_timeout_seconds: float
+    tournament_size: int
+    elite_count: int
+    mutation_rate: float
+    selection_method: str
+    crossover_method: str
+    mutation_method: str
+    fitness_method: str
+    base_config: SimulationConfig
+    policy_config: BaselinePolicyConfig
+    max_simulated_duration: Optional[float]
+    max_steps: Optional[int]
 
 
 @dataclass
@@ -74,6 +108,9 @@ class GeneticAlgorithmResult:
     termination_reason: str
     elapsed_seconds: float
     message: str
+    experiment_id: str = ""
+    timestamp_utc: str = ""
+    experiment_config: Optional[GAExperimentConfig] = None
 
     @property
     def candidates_evaluated(self):
@@ -118,6 +155,16 @@ def _validate_finite_number(value, name):
     if not finite:
         raise ValueError("{} must be a finite number".format(name))
     return float(value)
+
+
+def _validate_seed(value, name):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str)):
+        raise ValueError(
+            "{} must be a JSON-compatible int, float, or string".format(name)
+        )
+    if isinstance(value, float) and not math.isfinite(value):
+        raise ValueError("{} must be finite".format(name))
+    return value
 
 
 def _validate_positive_integer(value, name, maximum):
@@ -276,7 +323,7 @@ def _benchmark_worker(
     connection,
     candidate_config,
     policy_config,
-    seed,
+    benchmark_seed,
     dt,
     max_simulated_duration,
     max_steps,
@@ -285,7 +332,7 @@ def _benchmark_worker(
         result = run_benchmark(
             simulation_config=candidate_config,
             policy_config=policy_config,
-            seed=seed,
+            seed=benchmark_seed,
             dt=dt,
             max_duration=max_simulated_duration,
             max_steps=max_steps,
@@ -348,9 +395,11 @@ def _run_benchmark_with_deadline(
     benchmark_timeout_seconds,
     experiment_deadline,
     worker_target=None,
+    benchmark_seed=None,
 ):
     """Run one benchmark in a killable child process with wall-clock deadlines."""
     started = time.monotonic()
+    benchmark_seed = seed if benchmark_seed is None else benchmark_seed
     context = multiprocessing.get_context("spawn")
     receiver, sender = context.Pipe(duplex=False)
     process = context.Process(
@@ -359,7 +408,7 @@ def _run_benchmark_with_deadline(
             sender,
             candidate_config,
             policy_config,
-            seed,
+            benchmark_seed,
             dt,
             max_simulated_duration,
             max_steps,
@@ -368,15 +417,25 @@ def _run_benchmark_with_deadline(
 
     try:
         process.start()
-    except (OSError, RuntimeError) as error:
-        sender.close()
-        receiver.close()
+    except Exception as error:
+        try:
+            if process.pid is not None:
+                if process.is_alive():
+                    _terminate_and_join(process)
+                else:
+                    process.join()
+            process.close()
+        finally:
+            sender.close()
+            receiver.close()
+        total_limit_reached = time.monotonic() >= experiment_deadline
         return _BenchmarkExecution(
             result=_empty_benchmark_result(
                 EpisodeStatus.FAILED,
                 "benchmark worker could not start: {}".format(error),
             ),
             wall_clock_seconds=time.monotonic() - started,
+            total_runtime_limit_reached=total_limit_reached,
         )
     sender.close()
 
@@ -439,6 +498,8 @@ def _run_benchmark_with_deadline(
         receiver.close()
         process.close()
 
+    if time.monotonic() >= experiment_deadline:
+        total_limit_reached = True
     if timeout_reason is not None:
         result = _empty_benchmark_result(EpisodeStatus.TIMEOUT, timeout_reason)
     return _BenchmarkExecution(
@@ -492,6 +553,7 @@ def _make_candidate_evaluation(
     candidate_values,
     base_config,
     execution,
+    candidate_id,
 ):
     benchmark_result = execution.result
     completed = benchmark_result.status is EpisodeStatus.COMPLETED
@@ -512,6 +574,7 @@ def _make_candidate_evaluation(
         benchmark_result=benchmark_result,
         failure_reason=benchmark_result.failure_reason,
         timeout_reason=benchmark_result.timeout_reason,
+        candidate_id=candidate_id,
     )
 
 
@@ -526,6 +589,9 @@ def _make_result(
     termination_reason,
     started,
     message,
+    experiment_id,
+    timestamp_utc,
+    experiment_config,
 ):
     return GeneticAlgorithmResult(
         target_time=target_time,
@@ -552,6 +618,9 @@ def _make_result(
         termination_reason=termination_reason,
         elapsed_seconds=time.monotonic() - started,
         message=message,
+        experiment_id=experiment_id,
+        timestamp_utc=timestamp_utc,
+        experiment_config=experiment_config,
     )
 
 
@@ -572,6 +641,7 @@ def genetic_algorithm(
     policy_config=None,
     max_simulated_duration=3600.0,
     max_steps=1000000,
+    benchmark_seed=None,
 ):
     """Search bounded configurations while enforcing wall-clock run limits.
 
@@ -608,8 +678,19 @@ def genetic_algorithm(
         max_steps,
     )
     bounds = _validate_bounds(parameter_bounds)
+    seed = _validate_seed(seed, "seed")
+    benchmark_seed = (
+        seed
+        if benchmark_seed is None
+        else _validate_seed(benchmark_seed, "benchmark_seed")
+    )
     if base_config is None:
         base_config = SimulationConfig()
+    base_config = deepcopy(base_config)
+    if policy_config is None:
+        policy_config = BaselinePolicyConfig()
+    if not isinstance(policy_config, BaselinePolicyConfig):
+        raise TypeError("policy_config must be a BaselinePolicyConfig")
     try:
         generator = random.Random(seed)
     except (TypeError, ValueError) as error:
@@ -617,6 +698,31 @@ def genetic_algorithm(
 
     started = time.monotonic()
     experiment_deadline = started + max_runtime_seconds
+    timestamp_utc = datetime.now(timezone.utc).isoformat()
+    experiment_id = uuid.uuid4().hex
+    experiment_config = GAExperimentConfig(
+        target_time=target_time,
+        ga_seed=seed,
+        benchmark_seed=benchmark_seed,
+        dt=dt,
+        parameter_bounds=dict(bounds),
+        population_size=population_size,
+        generations=generations,
+        max_evaluations=max_evaluations,
+        max_runtime_seconds=max_runtime_seconds,
+        benchmark_timeout_seconds=benchmark_timeout_seconds,
+        tournament_size=tournament_size,
+        elite_count=elite_count,
+        mutation_rate=mutation_rate,
+        selection_method="tournament",
+        crossover_method="blend_arithmetic",
+        mutation_method="per_gene_uniform_resample",
+        fitness_method="absolute_completion_time_error",
+        base_config=deepcopy(base_config),
+        policy_config=policy_config,
+        max_simulated_duration=max_simulated_duration,
+        max_steps=max_steps,
+    )
     evaluations = []
     history = []
     best = None
@@ -673,26 +779,41 @@ def genetic_algorithm(
             candidate_config = deepcopy(base_config)
             for name, value in candidate_values.items():
                 setattr(candidate_config, name, value)
-            execution = _run_benchmark_with_deadline(
-                candidate_config=candidate_config,
-                policy_config=(
-                    policy_config
-                    if policy_config is not None
-                    else BaselinePolicyConfig()
-                ),
-                seed=seed,
-                dt=dt,
-                max_simulated_duration=max_simulated_duration,
-                max_steps=max_steps,
-                benchmark_timeout_seconds=benchmark_timeout_seconds,
-                experiment_deadline=experiment_deadline,
-            )
+            execution_error = False
+            try:
+                execution = _run_benchmark_with_deadline(
+                    candidate_config=candidate_config,
+                    policy_config=policy_config,
+                    seed=seed,
+                    benchmark_seed=benchmark_seed,
+                    dt=dt,
+                    max_simulated_duration=max_simulated_duration,
+                    max_steps=max_steps,
+                    benchmark_timeout_seconds=benchmark_timeout_seconds,
+                    experiment_deadline=experiment_deadline,
+                )
+            except Exception as error:
+                execution_error = True
+                execution = _BenchmarkExecution(
+                    result=_empty_benchmark_result(
+                        EpisodeStatus.FAILED,
+                        "benchmark execution failed: {}".format(error),
+                    ),
+                    wall_clock_seconds=0.0,
+                    total_runtime_limit_reached=(
+                        time.monotonic() >= experiment_deadline
+                    ),
+                )
             evaluation = _make_candidate_evaluation(
                 generation_number,
                 target_time,
                 candidate_values,
                 candidate_config,
                 execution,
+                "{}-eval-{:05d}".format(
+                    experiment_id,
+                    len(evaluations) + 1,
+                ),
             )
             evaluations.append(evaluation)
             generation_evaluations.append(evaluation)
@@ -707,6 +828,10 @@ def genetic_algorithm(
                 termination_reason = "total_runtime_limit_reached"
                 generation_complete = False
                 break
+            if execution_error:
+                termination_reason = "benchmark_execution_error"
+                generation_complete = False
+                break
 
         successful_generation = [
             item for item in generation_evaluations
@@ -717,24 +842,54 @@ def genetic_algorithm(
             if successful_generation
             else None
         )
-        if generation_evaluations:
-            history.append(
-                GenerationSummary(
-                    generation=generation_number,
-                    evaluations=len(generation_evaluations),
-                    successful_evaluations=len(successful_generation),
-                    completed=generation_complete,
-                    best_generation_error=(
-                        generation_best.fitness
-                        if generation_best is not None
-                        else None
-                    ),
-                    best_so_far_error=best.fitness if best is not None else None,
-                    best_so_far_values=(
-                        dict(best.candidate_values) if best is not None else None
-                    ),
-                )
+        generation_fitnesses = [
+            item.fitness for item in successful_generation
+        ]
+        history.append(
+            GenerationSummary(
+                generation=generation_number,
+                evaluations=len(generation_evaluations),
+                successful_evaluations=len(successful_generation),
+                completed=generation_complete,
+                best_generation_error=(
+                    generation_best.fitness
+                    if generation_best is not None
+                    else None
+                ),
+                best_so_far_error=best.fitness if best is not None else None,
+                best_so_far_values=(
+                    dict(best.candidate_values) if best is not None else None
+                ),
+                average_fitness=(
+                    sum(generation_fitnesses) / len(generation_fitnesses)
+                    if generation_fitnesses
+                    else None
+                ),
+                worst_fitness=(
+                    max(generation_fitnesses)
+                    if generation_fitnesses
+                    else None
+                ),
+                best_completion_time=(
+                    generation_best.simulated_time
+                    if generation_best is not None
+                    else None
+                ),
+                best_candidate_values=(
+                    dict(generation_best.candidate_values)
+                    if generation_best is not None
+                    else None
+                ),
+                failed_evaluations=sum(
+                    item.status is EpisodeStatus.FAILED
+                    for item in generation_evaluations
+                ),
+                timed_out_evaluations=sum(
+                    item.status is EpisodeStatus.TIMEOUT
+                    for item in generation_evaluations
+                ),
             )
+        )
 
         if not generation_complete:
             break
@@ -773,4 +928,7 @@ def genetic_algorithm(
         termination_reason=termination_reason,
         started=started,
         message=message,
+        experiment_id=experiment_id,
+        timestamp_utc=timestamp_utc,
+        experiment_config=experiment_config,
     )
